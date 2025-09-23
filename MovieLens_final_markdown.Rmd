@@ -1,0 +1,696 @@
+---
+output:
+  pdf_document: default
+  html_document: default
+header-includes:
+  - \usepackage{float}
+geometry: margin=1in
+---
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(
+  echo = TRUE,      # show your code
+  warning = FALSE,  # hide warnings
+  message = FALSE   # hide library loading messages
+)
+```
+
+# Introduction
+
+The presented project is called MovieLens Capstone Project. The target is to develop a movie recommendation system based on the knowledge learned so far during the 8 courses of the Professional Certificate in Data Science, taught by Rafael Irizarry. The quality of the movie recommendation model is evaluated using the RMSE at the target is to achieve the minimum RMSE possible. For model development and validation, the edx dataset is used. The final evaluation of the RMSE is performed on the final_holdout_test dataset. The edx and final_holdout_test datasets have been created using the code given during the course instructions.
+
+The present project comprises two ML models. 
+
+The first one is a simple linear model that takes into account threed types of bias, user bias, movie bias and genre bias. Those are added to the ratings to calculated adjusted ratings, that is the ouput variable of the linear model. The package glmnet has been used here because its ability to handle sparse matrixes and the related time saving required for training, especially when using such huge datasets like the MovieLens dataset with about 10M of observations. 
+
+The second one is a matrix factorization model that takes into account user bias, movie bias and calculates latent vectors for users and movies. The genre information does not flow as input into this model explicitely. For the calculation (training) of the latent vectors no specific package has been used. The calculation has been defined explicitly in the code. 
+
+In the next sections, the models are presented, including the approach used for data preparation (preprocessing and splitting), mathematic calculations, analysis and the results of the RMSE for the edx test set. At the end of the report, the final RMSE is calculated for the final_holdout_test set and the results are presented.  
+
+
+# Methods / Analysis
+
+## Linear glmnet model that considers user, movie and genre bias
+
+The linear model used is contained in th glmnet packages. This package has been used due to its ability to handle sparse matrixes, which is very efficient for big data like the MovieLens data set. The model uses a linear formula that captures systematic differences in ratings, using the following input variables: 
+
+  - Global mean rating – the average rating across all users and movies.
+  - User bias – some users consistently rate higher or lower than average.
+  - Movie bias – some movies are liked more or less on average.
+  - Genre bias – some genres tend to receive higher or lower ratings.
+
+
+### Maths behind the linear model
+The linear model predicts ratings using the formula:
+
+$$
+\hat{r}_{ui} = \mu + b_u + b_i + b_{genre}
+$$
+
+Where:
+
+- $\mu$ = global average rating  
+- $b_u$ = user bias (average deviation of user $u$ from $\mu$)  
+- $b_i$ = movie bias (average deviation of movie $i$ from $\mu$)  
+- $b_{genre}$ = average rating of the genres associated with the movie  
+
+### Pros and Cons of the linear model
+
+- **Pros:**  
+  - Simple and interpretable  
+  - Fast to compute (only when using sparse matrixes and the glmnet package)
+
+- **Cons:** 
+  - Complex preprocessing of the data set in order to calculate genre bias
+  - Can only capture explicit given information (like genre bias)
+  - Cannot capture complex hidden patterns in user–movie interactions  
+
+---
+
+### Code explained
+
+#### Libraries
+
+The following libraries have been used for this project.
+
+```{r}
+library(dplyr)
+library(tidyr)
+library(Matrix)
+library(glmnet)
+library(readr)
+library(tidyr)
+library(doParallel)
+library(ggplot2)
+library(knitr)
+```
+
+#### Read and explore data
+
+The edx data set has been stored as rds file and is read with readRDS. 
+Next, the unic number or movies and user Ids is identified and plotted into a table
+
+```{r}
+# 0) Read raw data
+```
+```{r}
+edx_raw   <- readRDS("edx.rds")
+
+#-------------------------
+# Data Exploration
+#-------------------------
+edx_raw %>% summarize(n_users = n_distinct(userId), n_movies = n_distinct(movieId), n_ratings = n())
+ggplot(edx_raw, aes(rating)) + geom_histogram(bins = 10)
+
+# Helper: RMSE
+rmse <- function(pred, obs) sqrt(mean((obs - pred)^2))
+```
+
+#### Preprocessing the dataset for the linear model 
+
+The edx dataset needs to be processed in a very elaborate way in order to be able to be used correctly by the glmnet linear model. A linear model needs explicit information in form of input columns. Therefore the user bias, movie bias and genre bias need to be calculated and written in separate columns. This means, these columns contain the rating averages for each user, each movie and each genre.
+
+The calculation of the user and movie averages is relatively simple and is performed by grouping the dataset by userId and by movieId and then by building the average for each group. The calculation of the genre average is far more complicated, because the edx dataset contains all the genres that a movie belongs to, in just one column. 
+
+Thus, in a first step (step 1a in the code below) the genres column needs to be separated/expanded into different genre columns, one column for each genre. The result is stored in the variable edx_expanded. These genre columns are filled with ones and zeros. The ones are placed where a movie belongs to a specific genre column. The rest is filled with zeros.
+
+Afterwards (1d and 1e in the code below), the dataset is filtered for each genre column containing a one. Then the mean is calculated for each genre and a genre average vector is created. This is stored in the variable genre_means. Next, a loop through each genre column compares the genre for each movie with the genres contained in genre_means vector and when the genre matches, the one previously contained in the genre columns is substituted by the corresponding genre average. If there is no genre match (there was a zero), nothing changes. At least, the genre average is added to the edx_expanded dataset as a new column: b_cGenre_rating. The new dataset is stored as edx_bG.
+
+The user and movie averages have been priorly calculated as explained before (grouping by user and movie and calculating the mean for each group) and a column containing the user / movie average is added to the dataset and stored in edx_bu and edx_bi respectively (1c in the code below). Then (1f in the code below), the edx_bG is joined to the edx_bu by userId and the to edx_bi by movieId. The resulting dataset contains all three averages, each explicitly written in each column, b_u, b_i and b_cGenre_rating. The resulting dataset is stored as edx_bias.
+
+The last part of the data preprocessing for the glmnet model is the factorization of the user and movie Ids and the conversion of the dataset to a sparse matrix. The sparse matrix is stored in a variable called Matrix_sparse. The factorization is required because the Ids shouldn't be considered as integers by the model. This would lead to a numerical ranking of the Ids and would lead to numerical correlations we do not want to capture and would decrease the accuracy of the model. The use of sparse matrix is very useful for the MovieLens dataset, since I have been strugging with memory problems during the whole project. The glmnet traing calculation had otherwise required much more time when using dense matrixes. This also has advantages in relation to the storage of the dataset. It requires much less capacity for storage due to the much more efficient storage of the genre columns. 
+
+```{r}
+#===============================================================================
+# Linear glmnet model that considers user, movie and genre bias 
+#===============================================================================
+
+#-------------------------
+# 1)Data Preprocessing
+#-------------------------
+# Clean column names
+colnames(edx_raw)   <- gsub("[^[:alnum:]_]", "_", colnames(edx_raw))
+
+
+# Ensure IDs are character
+edx_raw$userId   <- as.character(edx_raw$userId)
+edx_raw$movieId  <- as.character(edx_raw$movieId)
+
+
+```
+```{r}
+# 1a) Expand genres (wide dummy columns)
+```
+```{r}
+expand_genres <- function(df) {
+  df %>%
+    mutate(genres = gsub("\\|", ",", genres)) %>%
+    separate_rows(genres, sep = ",") %>%
+    mutate(value = 1) %>%
+    pivot_wider(names_from = genres, values_from = value, values_fill = 0)
+}
+
+edx_expanded   <- expand_genres(edx_raw)
+write_rds(edx_expanded, "edx_expanded.rds")
+
+##------------------------------------------------------------------------------
+## Visualization of a sample of the expanded edx containing one column per genre
+# Take a small sample of 5 movies
+sample_raw <- edx_raw %>% slice(1:5)
+
+# Show the raw genres column
+cat("Original edx_raw (sample):\n")
+kable(sample_raw[, c("movieId", "title", "genres")])
+
+# Apply expand_genres
+sample_expanded <- expand_genres(sample_raw)
+
+cat("\nExpanded edx (sample):\n")
+kable(
+  sample_expanded[, c("movieId", "userId", "rating", "Action", "Comedy", "Crime", "Sci-Fi")],
+  caption = "Sample of edx_bG with selected genre columns"
+)
+## Visualization of the genre distribution
+# Count how many movies have each genre
+genre_counts <- edx_expanded %>%
+  select(-userId, -movieId, -rating, -timestamp, -title) %>%  # only genre columns
+  summarise(across(everything(), ~sum(.))) %>%
+  pivot_longer(cols = everything(), names_to = "genre", values_to = "count")
+
+# Plot the distribution of the genres across all movies in the dataset
+ggplot(genre_counts, aes(x = reorder(genre, -count), y = count, fill = genre)) +
+  geom_bar(stat = "identity") +
+  theme_minimal() +
+  theme(axis.text.x = element_text(angle = 45, hjust = 1)) +
+  labs(title = "Number of Movies per Genre", x = "Genre", y = "Number of Movies") +
+  guides(fill = "none")
+##-----------------------------------------------------------------------------
+
+# Identify genre columns
+genre_cols <- setdiff(colnames(edx_expanded), c("userId","movieId","rating","timestamp","title"))
+
+```
+```{r}
+# 1b) Global mean rating
+```
+```{r}
+mu <- mean(edx_expanded$rating)
+
+```
+```{r}
+# 1c) User/movie biases
+```
+```{r}
+edx_bu <- edx_expanded %>%
+  group_by(userId) %>%
+  summarise(b_u = mean(rating - mu), .groups = "drop")
+
+edx_bi <- edx_expanded %>%
+  group_by(movieId) %>%
+  summarise(b_i = mean(rating - mu), .groups = "drop")
+
+```
+```{r}
+# 1d) Genre bias: Genre mean rating
+```
+```{r}
+genre_means <- lapply(genre_cols, function(g) {
+  m <- edx_expanded %>% filter(.data[[g]] == 1) %>% summarise(avg = mean(rating, na.rm = TRUE)) %>% pull(avg)
+  if (length(m) == 0 || is.na(m)) m <- mu
+  data.frame(genre = g, mean_rating = m)
+}) %>% bind_rows()
+
+cat("\nGenre_means (sample):\n")
+kable(genre_means)
+
+
+```
+```{r}
+# 1e) Genre bias: function for vectorized replacement with genre means
+```
+```{r}
+replace_with_genre_means_vec <- function(df, genre_means, mu, genre_cols) {
+  # add missing genre columns
+  missing_cols <- setdiff(genre_cols, colnames(df))
+  for (mc in missing_cols) df[[mc]] <- 0
+  
+  # vectorized multiplication: 0 → 0, 1 → mean rating
+  for (g in genre_cols) {
+    m <- genre_means$mean_rating[genre_means$genre == g]
+    m <- ifelse(length(m) == 0 || is.na(m), mu, as.numeric(m[1]))
+    df[[g]] <- df[[g]] * m
+  }
+  
+  # row mean of genres ignoring zeros
+  genre_matrix <- as.matrix(df[, genre_cols])
+  genre_matrix[genre_matrix == 0] <- NA
+  df$b_cGenre_rating <- rowMeans(genre_matrix, na.rm = TRUE)
+  df$b_cGenre_rating[is.na(df$b_cGenre_rating)] <- mu
+  df
+}
+##------------------------------------------------------------------------------
+## Visualization of a sample of the edx after calculation of genre averages and addition of a genre average column
+# Use the same sample as already used before for visualization
+edx_bG   <- replace_with_genre_means_vec(edx_expanded, genre_means, mu, genre_cols)
+
+sample_bG <- edx_bG %>%
+  filter(movieId %in% sample_raw$movieId, userId %in% sample_raw$userId)
+
+cat("\nExpanded edx_bG (sample):\n")
+kable(
+  sample_bG[, c("movieId", "userId", "rating", "Action", "Comedy", "Crime", "Sci-Fi")],
+  caption = "Sample of edx_bG with selected genre columns"
+)
+##------------------------------------------------------------------------------
+```
+```{r}
+# 1f) Add user/movie biases
+```
+```{r}
+add_biases <- function(df, edx_bu, edx_bi) {
+  df %>%
+    left_join(edx_bu, by = "userId") %>%
+    left_join(edx_bi, by = "movieId") %>%
+    mutate(
+      b_u = replace_na(b_u, 0),
+      b_i = replace_na(b_i, 0)
+    )
+}
+
+edx_bias   <- add_biases(edx_bG, edx_bu, edx_bi)
+
+
+```
+```{r}
+# 1g) Factorize IDs for glmnet model
+```
+```{r}
+edx_bias$userId_factor   <- factor(edx_bias$userId, levels = unique(edx_bias$userId))
+edx_bias$movieId_factor  <- factor(edx_bias$movieId, levels = unique(edx_bias$movieId))
+
+
+```
+```{r}
+# 1h) Build predictor sparse matrices (high amount of data)
+```
+```{r}
+predictor_cols <- c("userId_factor","movieId_factor","b_u","b_i","b_cGenre_rating")
+
+Matrix_sparse <- sparse.model.matrix(~ . - 1, data = edx_bias[predictor_cols])
+
+
+```
+
+#### Split into train and test
+
+In oder to be able to evaluate later the results from the linear glmnet model, the dataset in form of a sparse matrix (Matrix_sparse) is splitted into train and test (step 2 in the code below). 
+
+```{r}
+#-------------------------
+# 2) Train/test split inside edx
+#-------------------------
+```
+```{r}
+set.seed(42)
+n <- nrow(Matrix_sparse)
+train_idx <- sample(n, 0.8*n)
+x_train <- Matrix_sparse[train_idx, ]
+x_test  <- Matrix_sparse[-train_idx, ]
+y_train <- edx_bias$rating[train_idx]
+y_test  <- edx_bias$rating[-train_idx]
+
+```
+
+#### Training and evaluation of the glmnet model
+
+The next piece of code contains the training and evaluation of the linear glmnet model (step 3 and 4 in the code below).The training is performed on the train split of the sparse matrix, the evaluation is performed using the test split. 
+
+The package doParallel has been used to paralellize the training of the glmnet model. This allows to save time during training. The more cores the computer has, on which the calculation runs, the bigger the time saving for the training. 
+
+Cross validation is used in order to calculate the optimal regulation parameter lambda. The function cv.glmnet has been used with this purpose. The result is stored in the variable best_lambda. Then this variable is used during traing using the function glmnet(). The model is stored as glmnet_model and saved as rds format using saveRDS.
+
+The evaluation of the glmnet model is performed using the test split of the sparse matrix (Matrix_sparse). First, ratings are predicted by giving the variable glmnet_model as input argument to the predict() function. The predictions are stored as glmnet_pred_test. Then the rmse is calculated using the helper formula defined at the beginning of the script, that compares the prediction results (glmnet_pred_test) with the real ratings (y_test). The resulting rmse is 0.862. 
+
+```{r}
+#-------------------------
+# 3) Linear model parallelized
+#-------------------------
+
+# 3a) Train glmnet with CV (parallel if possible)
+```
+```{r}
+
+cl <- makeCluster(parallel::detectCores())
+doParallel::registerDoParallel(cl)
+
+cvfit <- cv.glmnet(x_train, y_train, alpha = 0.5, nfolds = 5, parallel = TRUE)
+best_lambda <- cvfit$lambda.min
+glmnet_model <- glmnet(x_train, y_train, alpha = 0.5, lambda = best_lambda)
+
+stopCluster(cl)  # stop parallel cluster
+
+# After fitting your linear model
+saveRDS(glmnet_model, file = "glmnet_model.rds")
+
+
+```
+```{r}
+#-------------------------
+# 4) Evaluation on edx test
+#-------------------------
+```
+```{r}
+glmnet_pred_test  <- predict(glmnet_model, newx = x_test)
+glmnet_rmse_test <- rmse(as.numeric(glmnet_pred_test), y_test)
+
+glmnet_mae_test <- mean(abs(y_test - glmnet_pred_test))
+cat("glmnet edx test MAE :", round(glmnet_mae_test, 4), "\n")
+cat("glmnet edx test RMSE:", rmse(as.numeric(glmnet_pred_test), y_test), "\n") # Internal RMSE: 0.8624846
+
+
+```
+
+## Matrix Factorization Model
+
+The used matrix factorization model is a latent factor model that takes into account user and movie bias, while capturing hidden interactions between users and movies through the use of latent vectors. The model learns user and movie biases like the linear model. Furthermore, during the training, it learns latent feature vectors for users and movies (hidden factors representing taste and movie characteristics). Then it predicts ratings by combining biases and latent factors. The higher the number of latent factors, the higher the amount of hidden patterns can be learned by the model, which is expected to increase the accuracy of the  model. 
+
+The matrix factorization (MF) model predicts user ratings using the formula:
+
+$$
+\hat{r}_{ui} = \mu + b_u + b_i + \mathbf{P}_u \cdot \mathbf{Q}_i^T
+$$
+
+Where:
+
+- $\mu$ = global average rating  
+- $b_u$ = user bias (average deviation of user $u$ from $\mu$)  
+- $b_i$ = movie bias (average deviation of movie $i$ from $\mu$)  
+- $\mathbf{P}_u$ = latent vector of hidden features for user $u$  
+- $\mathbf{Q}_i$ = latent vector of hidden features for movie $i$  
+
+The dot product $\mathbf{P}_u \cdot \mathbf{Q}_i^T$ captures **interactions between users and movies in the latent feature space**.
+
+### Pros and Cons
+
+- **Pros:**  
+  - Captures hidden patterns in user–movie interactions  
+  - Achieves lower RMSE than the glmnet model for the MovieLens dataset  
+
+- **Cons:**  
+  - Harder to interpret than linear models  
+  - Harder to adjust latent factors, regularization parameters to avoid overfitting 
+  - Slow calculation of the optimal cross validation parameters
+  - Slower to train, especially on large datasets
+
+### Code explained
+
+#### Preprocessing the dataset for the matrix factorization model
+
+The preprocessing of the dataset for the matrix factorization model is considerably simpler than for the linear glmnet model. The reason for this is that the matrix factorization model does not take into account genre information, so we can just ignore the genre column in the edx dataset. The matrix factorization model calculates the user bias, movie bias and the latent vectors (one latent vector for each movie and one for each user) during training. No averages need to be calculated or columns added during preprocessing. The only columns used as input for the matrix factorization model are the userId, the movieId and the rating, as well as the priorly calculated global mean (mu). Thus, the data preprocessing presented in the following (step 1 in the code below) comprise only the factorization of the IDs. The reason for the need to factorize the IDs was explained in the frame of the data preprocessing for the linear glmnet model.  
+
+```{r}
+#===============================================================================
+# Matrix Factorization model that considers user and movie bias and latent factors
+#===============================================================================
+
+```
+```{r}
+#-------------------------
+# 1) Data Preprocessing
+#-------------------------
+```
+```{r}
+
+edx <- edx_raw
+
+# make sure IDs are characters
+edx$userId <- as.character(edx$userId)
+edx$movieId <- as.character(edx$movieId)
+
+```
+```{r}
+# 1a) Factorize IDs for mf model
+```
+```{r}
+edx$user_ind <- as.integer(factor(edx$userId))
+edx$movie_ind <- as.integer(factor(edx$movieId))
+
+n_users <- max(edx$user_ind)
+n_movies <- max(edx$movie_ind)
+mu <- mean(edx$rating)
+
+user_levels <- levels(factor(edx$userId))
+movie_levels <- levels(factor(edx$movieId))
+
+```
+
+#### Split into train and test
+
+In oder to be able to evaluate later the results from the matrix factorization model, the edx dataset is splitted into train and test (step 2 in the code below). 
+
+```{r}
+#-------------------------
+# 2) Train/test split
+#-------------------------
+```
+```{r}
+set.seed(123)
+idx <- sample(nrow(edx), 0.8 * nrow(edx))
+mf_train <- edx[idx, ]
+mf_test  <- edx[-idx, ]
+
+```
+
+#### Training and evaluation of the matrix factorization model
+
+The matrix factorization model (step 3 in the code below) calculates / learns the user bias (b_u), the movie bias (b_i), the user latent vectors (P) and the movie latent vectors (Q) in a series of loops through the observations (rows) of the train split of the edx dataset. Prior to the training, the latent vectors are initialized with random values within a normal distribution, in order to avoid the symmetry problem. This means, if P and Q are initialized with zeros, the error keeps being zero through the loops over the rows and the model collapses to the following formula. It collapses the matrix factorization to a linear model. 
+
+$$
+\hat{r}_{ui} = \mu + b_u + b_i
+$$
+
+During training, the matrix factorization model uses two important hyperparameters: the learning rate (lr) and the regularization parameter (reg). The learning rate is used by the gradient descent and it defines the velocity with which the model approaches the optimal values of b_u, b_i, P and Q. It controls how quickly the model updates its parameters after each observed rating. If it is too high, training can become unstable and oscillate; if it is too low, convergence becomes very slow.Typical values for recommender systems lie in the range of 0.001–0.01.
+
+The regularization parameter defines the bias added to the model to avoid overfitting, improving the ability of the model to generalize. It penalizes large parameter values. Without regularization, the model might adapt too closely to the training set and perform poorly on unseen data. Common values are in the range 0.01–0.1.
+
+For this project, I selected randomly lr = 0.007 and reg = 0.05. These values are well within the standard ranges reported in the literature for matrix factorization with stochastic gradient descent (see Koren et al., 2009; Rendle, 2021). They provide a good balance between stability, speed of convergence, and generalization.
+
+Although hyperparameter tuning (e.g., grid search over multiple lr and reg combinations) could further optimize the model, the chosen values already achieved a low RMSE on the validation test set. This indicates that they are reasonable and effective for the dataset at hand. Since the RMSE achieved for the edx test split will provide the maximum score of the RMSE evaluation, no further tuning has been performed during the project. 
+
+After the completion of each loop accross all the row of the dataset, a prediction of ratings is calculated during each epoch. The loop through several epochs allows to improve the parameters b_u, b_i, P and Q. With increasing number of epochs, the accuracy of the model is expected to increase until a platteau develops and there is no further improvement with increasing number of epochs. 
+
+The model is stored in a variable called mf_model and saved as rds file using saveRDS.
+
+The evaluation of the model is performed on the test split of the edx dataset (step 4 in the code below). The predictions are explicitly calculated using the formula for the matrix factorization presented above, for all user and movie IDs present in the test split of the dataset. Then the rmse is calculated using the helper formula defined at the beginning of the script, that compares the prediction results (mf_test_preds) with the real ratings (mf_test$rating). The resulting rmse is 0.8596. 
+
+```{r}
+#-------------------------
+# 3) Matrix Factorization (no genre info)
+#-------------------------
+```
+```{r}
+k <- 8          # latent dimensions
+n_epochs <- 6
+lr <- 0.007
+reg <- 0.05
+
+set.seed(42)
+P <- matrix(rnorm(n_users * k, 0, 0.1), nrow = n_users)
+Q <- matrix(rnorm(n_movies * k, 0, 0.1), nrow = n_movies)
+b_u <- rep(0, n_users)
+b_i <- rep(0, n_movies)
+
+for (epoch in 1:n_epochs) {
+  idx <- sample(nrow(mf_train))
+  for (t in idx) {
+    u <- mf_train$user_ind[t]
+    i <- mf_train$movie_ind[t]
+    r_ui <- mf_train$rating[t]
+    
+    # prediction
+    pred <- mu + b_u[u] + b_i[i] + sum(P[u, ] * Q[i, ])
+    err <- r_ui - pred
+    
+    # updates
+    b_u[u] <- b_u[u] + lr * (err - reg * b_u[u])
+    b_i[i] <- b_i[i] + lr * (err - reg * b_i[i])
+    P[u, ] <- P[u, ] + lr * (err * Q[i, ] - reg * P[u, ])
+    Q[i, ] <- Q[i, ] + lr * (err * P[u, ] - reg * Q[i, ])
+  }
+  
+  
+  preds <- mu + b_u[mf_train$user_ind] + b_i[mf_train$movie_ind] +
+    rowSums(P[mf_train$user_ind, ] * Q[mf_train$movie_ind, ])
+  mf_rmse <- sqrt(mean((mf_train$rating - preds)^2))
+  cat(sprintf("Epoch %d: Train RMSE = %.4f\n", epoch, mf_rmse))
+}
+
+##------------------------------------------------------------------------------
+## Visualization of a sample of the calculated / learned b_u, b_i, P and Q
+# Use the same sample as already used before for visualization
+sample_indices <- sample_raw %>%
+  mutate(
+    user_ind = match(userId, user_levels),
+    movie_ind = match(movieId, movie_levels)
+  )
+
+sample_params <- sample_indices %>%
+  rowwise() %>%
+  mutate(
+    b_u_val = b_u[user_ind],
+    b_i_val = b_i[movie_ind],
+    P_vec  = list(toString(round(P[user_ind, ], 2))),
+    Q_vec  = list(toString(round(P[user_ind, ], 2)))
+  ) %>%
+  ungroup() %>%
+  select(movieId, userId, b_u_val, b_i_val, P_vec, Q_vec)
+
+# Display in RMarkdown using kable ---
+kable(sample_params)
+##------------------------------------------------------------------------------
+
+mf_model <- list(
+  mu  = mu,
+  b_u = b_u,
+  b_i = b_i,
+  P   = P,
+  Q   = Q
+)
+
+saveRDS(mf_model, file = "mf_model.rds")
+
+```
+```{r}
+#-------------------------
+# 4) Evaluation on edx test
+#-------------------------
+```
+```{r}
+mf_test_preds <- mu + b_u[mf_test$user_ind] + b_i[mf_test$movie_ind] +
+  rowSums(P[mf_test$user_ind, ] * Q[mf_test$movie_ind, ])
+mf_rmse_test <- sqrt(mean((mf_test$rating - mf_test_preds)^2))
+mf_mae_test  <- mean(abs(mf_test$rating - mf_test_preds))
+cat("mf edx test RMSE:", round(mf_rmse_test, 4), "\n")
+cat("mf edx test MAE :", round(mf_mae_test, 4), "\n")
+
+
+
+```
+
+## Final evaluation on the final_holdout_test and RMSE calculation
+
+Since the matrix factorization model offers better accuracy (lower RMSE) than the linear glmnet model, the former has been used to make predictions on the final_holdout_test and calculate its RMSE. The final RMSE is 0.8596. This RMSE is practically the same as the RMSE calculated on the edx test split with the matrix factorization model. This is due to the fact that all users and movies contained in the final_holdout_test are aswell contained in the edx dataset that has been used for training. This means, the model does not need to extrapolate to unknown users or movies. 
+
+The preprocessing of the final_holdout_test has been performed exactly in the same way as the edx dataset for the matrix factorization model. This means, the preprocessing is simple and comprise only the factorization of the IDs. However, one additional step was performed on the final_holdout_test. The parameters b_u, b_i, P and Q were "expanded" for the case that additional/different user IDs or movie IDs are present in the final_holdout_test. This allows to use any dataset that contains userId, movieId and rating for a final evaluation of the model, even if it contains different movies or users. 
+
+```{r}
+#===============================================================================
+# Final Holdout Evaluation (using the mf model)
+#===============================================================================
+```
+```{r}
+final_raw <- readRDS("final_holdout_test.rds")
+colnames(final_raw) <- gsub("[^[:alnum:]_]", "_", colnames(final_raw))
+final_raw$userId  <- as.character(final_raw$userId)
+final_raw$movieId <- as.character(final_raw$movieId)
+
+final <- final_raw
+
+# map users/movies using training levels
+final$user_ind <- as.integer(factor(final$userId, levels = user_levels))
+final$movie_ind <- as.integer(factor(final$movieId, levels = movie_levels))
+
+# extend P/Q and biases with averages for new users/movies
+max_u <- max(final$user_ind, na.rm = TRUE)
+max_m <- max(final$movie_ind, na.rm = TRUE)
+
+avg_P <- colMeans(P)
+avg_Q <- colMeans(Q)
+avg_b_u <- mean(b_u)
+avg_b_i <- mean(b_i)
+
+if (max_u > nrow(P)) {
+  P <- rbind(P, matrix(rep(avg_P, max_u - nrow(P)), ncol = k, byrow = TRUE))
+  b_u <- c(b_u, rep(avg_b_u, max_u - length(b_u)))
+}
+if (max_m > nrow(Q)) {
+  Q <- rbind(Q, matrix(rep(avg_Q, max_m - nrow(Q)), ncol = k, byrow = TRUE))
+  b_i <- c(b_i, rep(avg_b_i, max_m - length(b_i)))
+}
+
+# predictions
+ui <- final$user_ind
+mi <- final$movie_ind
+preds_final <- mu + b_u[ui] + b_i[mi] +
+  rowSums(P[ui, , drop = FALSE] * Q[mi, , drop = FALSE])
+
+# evaluation
+rmse_final <- sqrt(mean((final$rating - preds_final)^2, na.rm = TRUE))
+mae_final  <- mean(abs(final$rating - preds_final), na.rm = TRUE)
+cat("Final Holdout RMSE:", round(rmse_final, 4), "\n")
+cat("Final Holdout MAE :", round(mae_final, 4), "\n")
+```
+
+
+# Results
+
+## Comparison of Model Results
+
+The RMSE was calculated for the edx test for both, the linear model and the matrix factorization. As the following table shows, the RMSE is lower for the matrix factorization model. For this reason, the matrix factorization model was used to predict ratings on the final_holdout_test, which is as well presented in the table. 
+
+```{r results='asis', echo=FALSE}
+
+results_capstone <- data.frame(
+  Model = c("Linear Model with Biases", "Matrix Factorization (latent factors)", "Final Holdout RMSE"),
+  `Test RMSE` = c(round(glmnet_rmse_test, 4), round(mf_rmse_test, 4), round(rmse_final, 4))
+)
+
+knitr::kable(
+  results_capstone,
+  format = "latex",
+  booktabs = TRUE,
+  longtable = TRUE,
+  caption = "Comparison of Model Results from this Project"
+)
+
+#kable(results_capstone, format = "latex", booktabs = TRUE, caption = "Comparison of Model Results from this Project")
+```
+
+These results are considerably better (i.e. the RMSE is lower) than those presented during the course "HarvardX PH125.8x
+Data Science: Machine Learning". See table below.
+
+```{r results='asis', echo=FALSE}
+
+results_course <- data.frame(
+  Model = c("Just the global average", "Movie Effect Model (movie bias)", "Movie + User Effect Model (movie and user bias)"),
+  `RMSE` = c(1.0482202, 0.9862839, 0.9077043)
+)
+
+kable(results_course, format = "latex", booktabs = TRUE, caption = "Comparison of Model Results from the Machine Learning Course")  
+```
+  
+The lower RMSE achieved in this project is reasoned by the additional use of the genre effect/bias as input for the linear glmnet model and from the ability to capture hidden patters through latent factors in the matrix factorization model. 
+
+
+# Conclusion
+
+The matrix factorization model performs better when used on the MovieLens dataset, in comparison to the linear glmnet model. The matrix factorization model does not take into account the information about the movie genre explicitely, because no genre information is used as input. It uses latent vectors to identify hidden patterns and relationships only from the user Id, movie Id and rating information. And despite this fact, the matrix factorization model gets higher results on the edx test set. This means, that the 8 latent factors and the latent vectors learned during training capture other more important relationships between the users and the movies that the relationship to the genre. These latent factors might capture aspects like the love of some users for animals in family movies or the preferences of horror movies based on monsters than on paranormal activities. These are just a very few examples. We, as programmer of the  model, are not aware of these hidden aspects or relationships, but the matrix factorization model is able to learn this from the creation of vectors for each user and movie observation.
+
+The linear model, on the other side, gets the explicit information of the user and movie bias (user and movie averages), as well as the genre bias and can identify relationships between users and their preferences for specific genres through the calculation of proportional factors. These factors are learned during training and are multiplied with the user, movie and genre bias (rating averages) to calculate a predicted rating. However, this model is not able to capture hidden patters from the implicit information contained in the dataset given just by the user Ids, movie Ids and the ratings. 
+
+In conclusion, the matrix factorization model performs better in the edx test. For this reason, this model has been used for the calculation of the RMSE for the final_holdout_test.
+
+Further improvements of the linear model might be achieved through the explicit definition of further criteria or patterns. The matrix factorization model might be even improved through the explicity input of the genre bias (genre rating average), such that the latent factors used (8 in this project) does not capture patters related to the genre, but other different, more meaningfull patterns. Increasing the number of latent factors used might also increase the accuracy of the model and decrease the resulting rmse. Furthermore, in industry settings, the learning rate and the regularization hyperparameters are usually tuned with automated search strategies such as random search or Bayesian optimization, which systematically explore the parameter space to identify the best-performing combination. This might even further improve the accuracy of the matrix factorization model, but requires considerably more calculation time for training and memory availability. 
+
+
+# References
+
+- Koren, Y., Bell, R., & Volinsky, C. (2009). *Matrix factorization techniques for recommender systems.* IEEE Computer, 42(8), 30–37. https://doi.org/10.1109/MC.2009.263  
+
+- Rendle, S. (2021). *Recommender Systems: The Textbook (Lecture Notes).* University of Konstanz. [Available online: https://arxiv.org/abs/2101.01318]  
+
+- Friedman, J., Hastie, T., & Tibshirani, R. (2023). *glmnet: Lasso and Elastic-Net Regularized Generalized Linear Models.* R package version 4.1-6. https://cran.r-project.org/package=glmnet  
+
+- ChatGPT (2025). OpenAI. Assistance in optimizing R code for the MovieLens project, including:  
+  - Using **sparse matrices** to efficiently train the regularized linear model with `glmnet`.  
+  - Leveraging the **doParallel** package for parallelized cross-validation, reducing computation time.  
+  - Structuring the R Markdown workflow for reproducible reporting.
